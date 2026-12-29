@@ -26,6 +26,7 @@
 
     <ItemGroup>
       <Using Include="TkSharp.Core.Common" />
+      <InternalsVisibleTo Include="TkSharp.Merging.Tests" />
     </ItemGroup>
 
 </Project>

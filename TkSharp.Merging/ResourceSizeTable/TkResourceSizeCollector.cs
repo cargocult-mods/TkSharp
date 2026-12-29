@@ -1,5 +1,6 @@
+using System.Buffers.Binary;
 using System.Diagnostics.Contracts;
-using CommunityToolkit.HighPerformance.Buffers;
+using System.Text;
 using Revrs;
 using RstbLibrary;
 using RstbLibrary.Helpers;
@@ -13,11 +14,29 @@ namespace TkSharp.Merging.ResourceSizeTable;
 // ReSharper disable StringLiteralTypo
 public sealed class TkResourceSizeCollector
 {
+    private const int TOTK_MIN_RESTBL_STR_SIZE = 160;
+    private const int TOTK_RESTBL_HEADER_SIZE = 22;
+
     private readonly ITkModWriter _writer;
     private readonly ITkRom _rom;
     private readonly string _relativePath;
     private readonly Rstb _result;
-    private readonly Rstb _vanilla;
+    private readonly uint _vanillaVersion;
+    private readonly int _fixedOverflowKeySize;
+    // Guarded by lock (_result). All string keys use strict Ordinal comparison
+    // (never Rstb.OverflowTable's default CurrentCulture comparer).
+    private readonly Dictionary<string, uint> _overflowEntries;
+    private readonly HashSet<uint> _overflowHashes;
+    private readonly HashSet<string> _collectedOverflowPaths = new(StringComparer.Ordinal);
+    private readonly Dictionary<uint, string> _customHashToPath = new();
+    private readonly HashSet<uint> _collectedVanillaHashes = new();
+    // Reverse map from CRC32 -> vanilla RESTBL resource name for vanilla paths discoverable
+    // from _rom's metadata tables (AddressTable values + FileEntry version tables).
+    // Residual limitation: those tables cover only version-redirected vanilla files (~298 of
+    // 379,605 vanilla HashTable hashes on 1.1.2). Unindexed loose vanilla files and
+    // pack-internal vanilla members cannot be reverse-mapped from ITkRom alone because
+    // TkChecksums and TkPackFileLookup store hashes, not path strings.
+    private readonly Dictionary<uint, string> _vanillaHashToKnownPath = new();
 
     public TkResourceSizeCollector(ITkModWriter writer, ITkRom rom)
     {
@@ -30,22 +49,100 @@ public sealed class TkResourceSizeCollector
         
         using var vanillaRstb = _rom.GetVanilla(_relativePath);
         _result = Rstb.FromBinary(vanillaRstb.Span);
-        _vanilla = Rstb.FromBinary(vanillaRstb.Span);
+
+        _vanillaVersion = 1u;
+        _fixedOverflowKeySize = TOTK_MIN_RESTBL_STR_SIZE;
+        if (vanillaRstb.Span.Length >= TOTK_RESTBL_HEADER_SIZE &&
+            vanillaRstb.Span[..6].SequenceEqual("RESTBL"u8)) {
+            uint parsedVersion = BinaryPrimitives.ReadUInt32LittleEndian(vanillaRstb.Span.Slice(6, 4));
+            if (parsedVersion > 0) {
+                _vanillaVersion = parsedVersion;
+            }
+            uint vanillaStrSize = BinaryPrimitives.ReadUInt32LittleEndian(vanillaRstb.Span.Slice(10, 4));
+            if (vanillaStrSize >= TOTK_MIN_RESTBL_STR_SIZE && vanillaStrSize <= 4096) {
+                _fixedOverflowKeySize = (int)vanillaStrSize;
+            }
+        }
+
+        _overflowEntries = new Dictionary<string, uint>(
+            _result.OverflowTable.Count, StringComparer.Ordinal);
+        foreach (var (k, v) in _result.OverflowTable) {
+            _overflowEntries[k] = v;
+        }
+        _overflowHashes = new HashSet<uint>(
+            _overflowEntries.Keys.Select(k => Crc32.Compute(k)));
+
+        SeedKnownVanillaPaths();
+    }
+
+    private void SeedKnownVanillaPaths()
+    {
+        // AddressTable maps unversioned canonical -> versioned RESTBL path (e.g.,
+        // "ELink2/elink2.Product.belnk" -> "ELink2/elink2.Product.110.belnk").
+        // Real vanilla RESTBL hashes match AddressTable.Values (68/68 on 1.1.2), not Keys (0/68).
+        if (_rom.AddressTable is not null) {
+            foreach (var versionedPath in _rom.AddressTable.Values) {
+                TrySeedKnownVanillaPath(versionedPath);
+            }
+        }
+
+        if (_rom.EventFlowVersions.Dictionary is { } eventFlowDict) {
+            foreach (var (name, version) in eventFlowDict) {
+                TrySeedKnownVanillaPath($"Event/EventFlow/{name}.{version}.bfevfl");
+            }
+        }
+
+        if (_rom.EffectVersions.Dictionary is { } effectDict) {
+            foreach (var effectFileName in effectDict.Values) {
+                TrySeedKnownVanillaPath($"Effect/{effectFileName}.Nin_NX_NVN.esetb.byml");
+            }
+        }
+
+        if (_rom.AiVersions.Dictionary is { } aiDict) {
+            foreach (var aiPath in aiDict.Values) {
+                TrySeedKnownVanillaPath(aiPath);
+            }
+        }
+
+        if (_rom.LogicVersions.Dictionary is { } logicDict) {
+            foreach (var logicPath in logicDict.Values) {
+                TrySeedKnownVanillaPath(logicPath);
+            }
+        }
+
+        if (_rom.SequenceVersions.Dictionary is { } sequenceDict) {
+            foreach (var sequencePath in sequenceDict.Values) {
+                TrySeedKnownVanillaPath(sequencePath);
+            }
+        }
+    }
+
+    private void TrySeedKnownVanillaPath(string? path)
+    {
+        if (string.IsNullOrEmpty(path)) {
+            return;
+        }
+
+        var canonical = GetResourceName(path);
+        uint vh = Crc32.Compute(canonical);
+        if (_result.HashTable.ContainsKey(vh) && !_overflowHashes.Contains(vh)) {
+            _vanillaHashToKnownPath.TryAdd(vh, canonical);
+        }
     }
     
     public void Write()
     {
         using MemoryStream ms = new();
-        _result.WriteBinary(ms);
+        lock (_result) {
+            WriteRestblWithFixedKeySize(
+                _result.HashTable, _overflowEntries, ms, _fixedOverflowKeySize, _vanillaVersion);
+        }
 
         var buffer = ms.GetSpan();
-        
-        using var compressed = SpanOwner<byte>.Allocate(buffer.Count);
-        var compressedData = compressed.Span;
-        var compressedSize = _rom.Zstd.Compress(buffer, compressedData);
+        using var compressed = _rom.Zstd.Compress(buffer);
 
         using var output = _writer.OpenWrite(Path.Combine("romfs", _relativePath));
-        output.Write(compressedData[..compressedSize]);
+        output.Write(compressed.Span);
     }
 
     public void Collect(int fileSizeCompressed, int fileSizeDecompressed, string path, in Span<byte> data, uint resourceSizeOverride = 0)
@@ -71,34 +168,183 @@ public sealed class TkResourceSizeCollector
             ? GetResourceSize((uint)fileSizeCompressed, (uint)fileSizeDecompressed, path, canonical, extension, data)
             : resourceSizeOverride;
 
-        if (_result.OverflowTable.ContainsKey(canonical)) {
-            lock (_result) {
-                _result.OverflowTable[canonical] = size;
-            }
-
-            return;
+        // TOTK 1.2.1 findResourceSize treats sizes as signed 32-bit integers:
+        // CrcTable checks `cmp w8, #0; b.gt` and NameTable checks `tbz w8, #31`.
+        // Reject size == 0 or >= 0x80000000 before mutating table state.
+        if ((int)size <= 0) {
+            throw new ArgumentOutOfRangeException(
+                nameof(resourceSizeOverride),
+                $"RESTBL size must be a positive signed 32-bit int (> 0 and <= {int.MaxValue}), got {size} (0x{size:X8}) for '{canonical}'.");
         }
 
         var hash = Crc32.Compute(canonical);
         lock (_result) {
-            if (_result.HashTable.TryAdd(hash, size)) {
+            // 1. Any hash already owned by OverflowTable (all 16 vanilla collision hashes,
+            //    plus any promoted collision) stays strictly in OverflowTable.
+            //    First collection of a path uses '=' (allowing intentional shrink per RT1);
+            //    subsequent collections of that path in the same merge keep Math.Max.
+            if (_overflowHashes.Contains(hash)) {
+                if (_collectedOverflowPaths.Add(canonical)) {
+                    _overflowEntries[canonical] = size;
+                }
+                else if (!_overflowEntries.TryGetValue(canonical, out var existingOverflow) || size > existingOverflow) {
+                    _overflowEntries[canonical] = size;
+                }
                 return;
             }
-        }
-        
-        // If the hash is not in the vanilla
-        // RSTB it is a hash collision
-        if (!_vanilla.HashTable.ContainsKey(hash)) {
-            lock (_result) {
-                _result.OverflowTable[canonical] = size;
+
+            // 2. Brand-new custom hash (absent from both vanilla and prior custom entries).
+            if (_result.HashTable.TryAdd(hash, size)) {
+                _customHashToPath[hash] = canonical;
+                return;
             }
 
-            return;
+            // 3. Hash belongs to a custom path added earlier in this merge.
+            if (_customHashToPath.TryGetValue(hash, out var existingCustomPath)) {
+                if (StringComparer.Ordinal.Equals(existingCustomPath, canonical)) {
+                    if (size > _result.HashTable[hash]) {
+                        _result.HashTable[hash] = size;
+                    }
+                    return;
+                }
+
+                // True custom-vs-custom CRC32 collision: unshadow HashTable and move BOTH
+                // paths to OverflowTable. Mark both as collected so repeat collections keep max.
+                var existingCustomSize = _result.HashTable[hash];
+                _result.HashTable.Remove(hash);
+                _customHashToPath.Remove(hash);
+                _overflowHashes.Add(hash);
+                _collectedOverflowPaths.Add(existingCustomPath);
+                _collectedOverflowPaths.Add(canonical);
+                _overflowEntries[existingCustomPath] = existingCustomSize;
+                _overflowEntries[canonical] = size;
+                return;
+            }
+
+            // 4. Existing vanilla HashTable entry.
+            //    4a. If we know the vanilla RESTBL path for this hash and it differs from
+            //        `canonical`, this is a custom-vs-vanilla HashTable CRC32 collision:
+            //        promote BOTH paths into OverflowTable and remove the HashTable shadow
+            //        so the vanilla asset's size is never overwritten downward.
+            if (_vanillaHashToKnownPath.TryGetValue(hash, out var knownVanillaPath) &&
+                !StringComparer.Ordinal.Equals(knownVanillaPath, canonical)) {
+                var existingVanillaSize = _result.HashTable[hash];
+                _result.HashTable.Remove(hash);
+                _overflowHashes.Add(hash);
+                if (_collectedVanillaHashes.Contains(hash)) {
+                    _collectedOverflowPaths.Add(knownVanillaPath);
+                }
+                _collectedOverflowPaths.Add(canonical);
+                _overflowEntries[knownVanillaPath] = existingVanillaSize;
+                _overflowEntries[canonical] = size;
+                return;
+            }
+
+            //    4b. Genuine edit of the vanilla asset (or unindexed vanilla hash):
+            //        first edit replaces (supports intentional shrink per RT1);
+            //        subsequent collections in the same merge keep the max size.
+            if (_collectedVanillaHashes.Add(hash)) {
+                _result.HashTable[hash] = size;
+            }
+            else if (size > _result.HashTable[hash]) {
+                _result.HashTable[hash] = size;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Serializes a TOTK RESTBL with exact fixed OverflowKeySize (160 B / stride 164 B on 1.1.2/1.2.1),
+    /// preserved vanilla header version, strict unsigned UTF-8 byte sort order, positive signed
+    /// int32 size validation, and collision-safe deduplication.
+    /// </summary>
+    internal static void WriteRestblWithFixedKeySize(
+        IDictionary<uint, uint> sourceHashTable,
+        IDictionary<string, uint> sourceOverflowTable,
+        Stream output,
+        int fixedStrSize,
+        uint tableVersion)
+    {
+        var hashEntries = new Dictionary<uint, uint>(sourceHashTable.Count);
+        foreach (var (h, sz) in sourceHashTable) {
+            if ((int)sz <= 0) {
+                throw new InvalidOperationException(
+                    $"RESTBL HashTable entry 0x{h:X8} has invalid non-positive s32 size {sz} (0x{sz:X8}).");
+            }
+            hashEntries[h] = sz;
         }
 
-        lock (_result) {
-            _result.HashTable[hash] = size;
+        var groups = new Dictionary<uint, List<(byte[] KeyBytes, string Key, uint Size)>>();
+
+        foreach (var (key, size) in sourceOverflowTable) {
+            if ((int)size <= 0) {
+                throw new InvalidOperationException(
+                    $"RESTBL OverflowTable entry '{key}' has invalid non-positive s32 size {size} (0x{size:X8}).");
+            }
+            byte[] keyBytes = Encoding.UTF8.GetBytes(key);
+            if (keyBytes.Length >= fixedStrSize) {
+                throw new InvalidOperationException(
+                    $"RESTBL overflow path exceeds fixed {fixedStrSize}-byte slot ({keyBytes.Length} B): {key}");
+            }
+            uint crc = Crc32.Compute(keyBytes);
+            if (!groups.TryGetValue(crc, out var list)) {
+                list = new List<(byte[], string, uint)>();
+                groups[crc] = list;
+            }
+            list.Add((keyBytes, key, size));
         }
+
+        var keptOverflow = new List<(byte[] KeyBytes, uint Size)>(sourceOverflowTable.Count);
+        foreach (var (crc, group) in groups) {
+            if (group.Count >= 2) {
+                // Genuine CRC32 collision group: keep every member and unshadow any stray HashTable entry.
+                hashEntries.Remove(crc);
+                foreach (var item in group) {
+                    keptOverflow.Add((item.KeyBytes, item.Size));
+                }
+            }
+            else {
+                var item = group[0];
+                if (hashEntries.TryGetValue(crc, out var hSize)) {
+                    if (hSize == item.Size) {
+                        // Exact-size unreachable single duplicate: drop from NameTable.
+                        continue;
+                    }
+                    // Never silently emit a shadowed single-path mismatch (returns hSize under 1.2.1
+                    // and fails validation) and never silently delete an unknown HashTable partner.
+                    throw new InvalidOperationException(
+                        $"RESTBL single-path OverflowTable entry '{item.Key}' (size={item.Size}) is shadowed " +
+                        $"by HashTable[0x{crc:X8}]={hSize} with mismatched size.");
+                }
+                keptOverflow.Add((item.KeyBytes, item.Size));
+            }
+        }
+
+        var sortedHash = hashEntries.OrderBy(kv => kv.Key).ToArray();
+        keptOverflow.Sort((a, b) => a.KeyBytes.AsSpan().SequenceCompareTo(b.KeyBytes.AsSpan()));
+
+        int stride = fixedStrSize + 4;
+        int totalLen = TOTK_RESTBL_HEADER_SIZE + sortedHash.Length * 8 + keptOverflow.Count * stride;
+        byte[] buf = new byte[totalLen];
+        "RESTBL"u8.CopyTo(buf.AsSpan(0, 6));
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(6, 4), tableVersion);
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(10, 4), (uint)fixedStrSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(14, 4), (uint)sortedHash.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(18, 4), (uint)keptOverflow.Count);
+
+        int off = TOTK_RESTBL_HEADER_SIZE;
+        foreach (var (h, sz) in sortedHash) {
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(off, 4), h);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(off + 4, 4), sz);
+            off += 8;
+        }
+
+        foreach (var (keyBytes, sz) in keptOverflow) {
+            keyBytes.CopyTo(buf.AsSpan(off, keyBytes.Length));
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(off + fixedStrSize, 4), sz);
+            off += stride;
+        }
+
+        output.Write(buf);
     }
 
     [Pure]
