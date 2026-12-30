@@ -16,8 +16,15 @@ public sealed class TkResourceSizeCollectorTests
     private const string VanillaCollisionPathA = "Actor/TwnObj_HatenoObj_A_12.engine__actor__ActorParam.bgyml";
     private const string VanillaCollisionPathB = "Game/BSA/ActionSeqContainer/Toby_Escape.game__bsa__ActionSeqContainer.bgyml";
     private const uint VanillaCollisionCrc = 0x434D1491u;
-    private const string Vanilla112Path = "/mnt/jarvis-data/TOTK/Extracted romfs/System/Resource/ResourceSizeTable.Product.112.rsizetable.zs";
-    private const string Vanilla112AddressTablePath = "/mnt/jarvis-data/TOTK/Extracted romfs/System/AddressTable/Product.112.Nin_NX_NVN.atbl.byml.zs";
+    private static string? ResolveExtractedRomfsFile(params string[] relativeParts)
+    {
+        string? root = Environment.GetEnvironmentVariable("TOTK_EXTRACTED_ROMFS");
+        if (string.IsNullOrWhiteSpace(root)) {
+            return null;
+        }
+        string fullPath = Path.Combine([root, .. relativeParts]);
+        return File.Exists(fullPath) ? fullPath : null;
+    }
 
     private sealed class CapturingStream(Action<byte[]> onClose) : MemoryStream
     {
@@ -33,9 +40,9 @@ public sealed class TkResourceSizeCollectorTests
         }
     }
 
-    private sealed class InMemoryModWriter : ITkModWriter
+    internal sealed class InMemoryModWriter : ITkModWriter
     {
-        public Dictionary<string, byte[]> Files { get; } = new(StringComparer.Ordinal);
+        public System.Collections.Concurrent.ConcurrentDictionary<string, byte[]> Files { get; } = new(StringComparer.Ordinal);
 
         public Stream OpenWrite(string filePath)
         {
@@ -45,7 +52,7 @@ public sealed class TkResourceSizeCollectorTests
         public void SetRelativeFolder(string rootFolder) { }
     }
 
-    private sealed class FakeTkRom : ITkRom
+    internal sealed class FakeTkRom : ITkRom
     {
         private readonly byte[] _vanillaRstb;
         private readonly string _expectedPath;
@@ -77,12 +84,21 @@ public sealed class TkResourceSizeCollectorTests
             _eventFlowVersions is null ? default : _eventFlowVersions.GetAlternateLookup<ReadOnlySpan<char>>();
         public Dictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> EffectVersions =>
             _effectVersions is null ? default : _effectVersions.GetAlternateLookup<ReadOnlySpan<char>>();
-        public Dictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> AiVersions => default;
-        public Dictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> LogicVersions => default;
+        private readonly Dictionary<string, string> _emptyVersions = new(StringComparer.Ordinal);
+        public Dictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> AiVersions => _emptyVersions.GetAlternateLookup<ReadOnlySpan<char>>();
+        public Dictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> LogicVersions => _emptyVersions.GetAlternateLookup<ReadOnlySpan<char>>();
         public Dictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> SequenceVersions => default;
+
+        public Dictionary<string, byte[]> ExtraFiles { get; } = new();
 
         public RentedBuffer<byte> GetVanilla(string relativeFilePath, out bool isFoundMissing)
         {
+            if (ExtraFiles.TryGetValue(relativeFilePath, out var bytes)) {
+                isFoundMissing = false;
+                var file = RentedBuffer<byte>.Allocate(bytes.Length);
+                bytes.CopyTo(file.Span);
+                return file;
+            }
             if (!string.Equals(relativeFilePath, _expectedPath, StringComparison.Ordinal)) {
                 isFoundMissing = true;
                 return default;
@@ -109,7 +125,7 @@ public sealed class TkResourceSizeCollectorTests
         (byte[] KeyBytes, uint Size)[] NameEntries,
         byte[] RawBytes);
 
-    private static byte[] MakeRestbl(
+    internal static byte[] MakeRestbl(
         IReadOnlyList<(uint Hash, uint Size)> crcs,
         IReadOnlyList<(string Key, uint Size)> names,
         int strSize = 160,
@@ -559,12 +575,14 @@ public sealed class TkResourceSizeCollectorTests
     [Fact]
     public void RealVanilla112RestblRoundTrip_PreservesStride160AndAllCollisions()
     {
-        if (!File.Exists(Vanilla112Path)) {
+        string? vanilla112Path = ResolveExtractedRomfsFile(
+            "System", "Resource", "ResourceSizeTable.Product.112.rsizetable.zs");
+        if (vanilla112Path is null) {
             return;
         }
 
         using var zstd = new TkZstd(new MemoryStream());
-        byte[] vanillaRaw = zstd.Decompress(File.ReadAllBytes(Vanilla112Path));
+        byte[] vanillaRaw = zstd.Decompress(File.ReadAllBytes(vanilla112Path));
         var vanillaParsed = ParseRestbl(vanillaRaw);
         Assert.Equal(160u, vanillaParsed.StrSize);
         Assert.Equal(32, vanillaParsed.NameEntries.Length);
@@ -838,13 +856,17 @@ public sealed class TkResourceSizeCollectorTests
     [Fact]
     public void RealVanilla112AddressTable_ProtectsAddressedVanillaPathAgainstCustomCollision()
     {
-        if (!File.Exists(Vanilla112Path) || !File.Exists(Vanilla112AddressTablePath)) {
+        string? vanilla112Path = ResolveExtractedRomfsFile(
+            "System", "Resource", "ResourceSizeTable.Product.112.rsizetable.zs");
+        string? vanilla112AddressTablePath = ResolveExtractedRomfsFile(
+            "System", "AddressTable", "Product.112.Nin_NX_NVN.atbl.byml.zs");
+        if (vanilla112Path is null || vanilla112AddressTablePath is null) {
             return;
         }
 
         using var zstd = new TkZstd(new MemoryStream());
-        byte[] vanillaRaw = zstd.Decompress(File.ReadAllBytes(Vanilla112Path));
-        var addressTable = AddressTableParser.ParseAddressTable(File.ReadAllBytes(Vanilla112AddressTablePath), zstd);
+        byte[] vanillaRaw = zstd.Decompress(File.ReadAllBytes(vanilla112Path));
+        var addressTable = AddressTableParser.ParseAddressTable(File.ReadAllBytes(vanilla112AddressTablePath), zstd);
 
         const string targetKey = "ELink2/elink2.Product.belnk";
         Assert.True(addressTable.TryGetValue(targetKey, out string? versionedTarget));

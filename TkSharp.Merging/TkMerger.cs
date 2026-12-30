@@ -580,6 +580,7 @@ public sealed class TkMerger
     public ITkMerger? GetMerger(ReadOnlySpan<char> canonical, TkFileAttributes attributes = default)
     {
         return canonical switch {
+            HeapDefMerger.Canonical => new HeapDefMerger(_rom),
             "GameData/GameDataList.Product.byml" => GameDataMerger.Instance,
             "RSDB/Tag.Product.rstbl.byml" => RsdbTagMerger.Instance,
             "RSDB/GameSafetySetting.Product.rstbl.byml" => RsdbRowMergers.NameHash,
